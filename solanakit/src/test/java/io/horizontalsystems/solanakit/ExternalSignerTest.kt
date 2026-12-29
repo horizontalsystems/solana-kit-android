@@ -332,6 +332,63 @@ class ExternalSignerTest {
     }
 
     @Test
+    fun pointsOfSmallOrderAreTold() {
+        fun point(first: Int, last: Int = 0, fill: Int = 0) =
+            ByteArray(32) { fill.toByte() }.also { it[0] = first.toByte(); it[31] = last.toByte() }
+
+        // The identity, the point of order 2 (y = -1) and those of order 4 (y = 0)
+        assertTrue(Ed25519Point.isSmallOrder(point(1)))
+        assertTrue(Ed25519Point.isSmallOrder(point(0xEC, 0x7F, 0xFF)))
+        assertTrue(Ed25519Point.isSmallOrder(point(0)))
+        assertTrue(Ed25519Point.isSmallOrder(point(0, 0x80)))
+        // No canonical encodings: y = p, and the identity with the sign bit
+        assertTrue(Ed25519Point.isSmallOrder(point(0xED, 0x7F, 0xFF)))
+        assertTrue(Ed25519Point.isSmallOrder(point(1, 0x80)))
+        assertTrue(Ed25519Point.isSmallOrder(ByteArray(31)))
+
+        // The base point and keys in use
+        assertTrue(!Ed25519Point.isSmallOrder(point(0x58, 0x66, 0x66)))
+        assertTrue(!Ed25519Point.isSmallOrder(publicKey))
+        assertTrue(!Ed25519Point.isSmallOrder(recipient.publicKey.toByteArray()))
+    }
+
+    @Test
+    fun signatureForAKeyOfSmallOrderIsRefused() {
+        // Verifies for any message with a verifier that does not look at the order of the points
+        val weakKey = ByteArray(32).also { it[0] = 1 }
+        val forged = ByteArray(64).also { it[0] = 1 }
+
+        assertThrows<SolanaKit.SignError.InvalidSignature> {
+            SignatureVerifier.verified(forged, "any message".toByteArray(), weakKey)
+        }
+        // A signature whose R is the identity is refused for an ordinary key as well
+        assertThrows<SolanaKit.SignError.InvalidSignature> {
+            SignatureVerifier.verified(forged, "any message".toByteArray(), publicKey)
+        }
+    }
+
+    @Test
+    fun rawTransactionWithAnImpossibleSignatureCountIsRefused() {
+        // The count 0x7FFFFFFF: times 64 it wraps around to a negative number
+        val huge = byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x07, 0x00)
+
+        assertThrows<IllegalArgumentException> { RawTransaction.parse(huge) }
+    }
+
+    @Test
+    fun rawTransactionWithMoreSignaturesThanSignersIsRefused() = runBlocking {
+        val parsed = RawTransaction.parse(unsignedTransaction())
+        val twoSlots = RawTransaction.serialize(listOf(ByteArray(64), ByteArray(64)), parsed.messageBytes)
+        var asked = 0
+        val signer = StubSigner(publicKey) { asked++; signature(it) }
+
+        assertEquals(1, parsed.signerKeys.size)
+        assertThrows<IllegalArgumentException> { RawTransaction.parse(twoSlots) }
+        assertThrows<IllegalArgumentException> { SolanaKit.signTransaction(twoSlots, signer) }
+        assertEquals(0, asked)
+    }
+
+    @Test
     fun rawSigningRejectsSignatureOverOtherBytes() = runBlocking {
         val fixture = partiallySignedTransaction()
         val signer = StubSigner(publicKey) { signature(it + 0) }

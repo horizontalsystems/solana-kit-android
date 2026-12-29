@@ -69,9 +69,12 @@ internal object SignatureVerifier {
 
         if (signature.size != SIGNATURE_SIZE) throw SolanaKit.SignError.InvalidSignatureLength()
 
-        // The verifier takes S modulo the group order, so it would accept S + L as well; a node
-        // does not
+        // The verifier alone is not as strict as a node. It takes S modulo the group order, so it
+        // would accept S + L as well; and for a public key or an R of small order it accepts
+        // signatures that nobody needed a private key for.
         val valid = publicKey.size == PUBLIC_KEY_SIZE && isCanonical(signature) &&
+                !Ed25519Point.isSmallOrder(publicKey) &&
+                !Ed25519Point.isSmallOrder(signature.copyOfRange(0, PUBLIC_KEY_SIZE)) &&
                 TweetNaclFast.Signature(publicKey, ByteArray(0)).detached_verify(message, signature)
         if (!valid) throw SolanaKit.SignError.InvalidSignature()
 
@@ -89,6 +92,56 @@ internal object SignatureVerifier {
     // use, so a signer that writes into its argument cannot change what is broadcast.
     suspend fun signature(message: ByteArray, signer: ISigner, publicKey: ByteArray): ByteArray =
         verified(signer.sign(message.copyOf()), message, publicKey)
+}
+
+/**
+ * Just enough of the ed25519 curve to tell whether 32 bytes are a point of small order: one of
+ * the eight points that give the identity when multiplied by 8. Bytes that are no canonical
+ * encoding of a point count as such, since a node refuses them as well.
+ */
+internal object Ed25519Point {
+    private val P = BigInteger.TWO.pow(255) - BigInteger.valueOf(19)
+    private val D = (-BigInteger.valueOf(121665) * BigInteger.valueOf(121666).modInverse(P)).mod(P)
+    private val SQRT_MINUS_ONE = BigInteger.TWO.modPow((P - BigInteger.ONE) / BigInteger.valueOf(4), P)
+
+    fun isSmallOrder(encoded: ByteArray): Boolean {
+        var point = decode(encoded) ?: return true
+        repeat(3) { point = add(point, point) }
+
+        return point.first.signum() == 0 && point.second == BigInteger.ONE
+    }
+
+    // y in the low 255 bits, little-endian; the top bit is the parity of x
+    private fun decode(encoded: ByteArray): Pair<BigInteger, BigInteger>? {
+        if (encoded.size != 32) return null
+
+        val bytes = encoded.reversedArray()
+        val odd = bytes[0].toInt() and 0x80 != 0
+        bytes[0] = (bytes[0].toInt() and 0x7F).toByte()
+        val y = BigInteger(1, bytes)
+        if (y >= P) return null
+
+        // x^2 = (y^2 - 1) / (d y^2 + 1)
+        val y2 = y * y
+        val x2 = ((y2 - BigInteger.ONE) * (D * y2 + BigInteger.ONE).modInverse(P)).mod(P)
+        var x = x2.modPow((P + BigInteger.valueOf(3)) / BigInteger.valueOf(8), P)
+        if ((x * x).mod(P) != x2) x = (x * SQRT_MINUS_ONE).mod(P)
+        if ((x * x).mod(P) != x2) return null
+        if (x.signum() == 0 && odd) return null
+        if (x.testBit(0) != odd) x = P - x
+
+        return Pair(x, y)
+    }
+
+    private fun add(a: Pair<BigInteger, BigInteger>, b: Pair<BigInteger, BigInteger>): Pair<BigInteger, BigInteger> {
+        val (x1, y1) = a
+        val (x2, y2) = b
+        val product = (D * x1 * x2 * y1 * y2).mod(P)
+        val x = ((x1 * y2 + x2 * y1) * (BigInteger.ONE + product).modInverse(P)).mod(P)
+        val y = ((y1 * y2 + x1 * x2) * (BigInteger.ONE - product).mod(P).modInverse(P)).mod(P)
+
+        return Pair(x, y)
+    }
 }
 
 /**
@@ -114,6 +167,8 @@ internal class RawTransaction(
         val keyCount = Binary.decodeLength(messageBytes.copyOfRange(offset, messageBytes.size))
         offset = messageBytes.size - keyCount.bytes.size
         require(requiredSignatures <= keyCount.length) { "More required signatures than account keys" }
+        // Missing slots are filled in later; slots beyond the header's count contradict it
+        require(signatures.size <= requiredSignatures) { "More signatures than required signers" }
 
         signerKeys = List(requiredSignatures) { messageBytes.copyOfRange(offset + it * 32, offset + (it + 1) * 32) }
     }
@@ -131,7 +186,8 @@ internal class RawTransaction(
         fun parse(rawTransaction: ByteArray): RawTransaction {
             val count = Binary.decodeLength(rawTransaction)
             var rest = count.bytes
-            require(rest.size >= count.length * SIGNATURE_SIZE) { "Transaction is shorter than its signatures" }
+            // By division: the count is read off the wire, and times 64 it can wrap around
+            require(count.length >= 0 && count.length <= rest.size / SIGNATURE_SIZE) { "Transaction is shorter than its signatures" }
 
             val signatures = List(count.length) {
                 rest.copyOfRange(it * SIGNATURE_SIZE, (it + 1) * SIGNATURE_SIZE)
