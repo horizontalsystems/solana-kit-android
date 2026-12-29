@@ -316,6 +316,22 @@ class ExternalSignerTest {
     }
 
     @Test
+    fun rawSigningRejectsSignatureWithGroupOrderAddedToS() = runBlocking {
+        val fixture = partiallySignedTransaction()
+        val groupOrder = java.math.BigInteger("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed", 16)
+        // The same signature to a verifier that reduces S, which a node does not
+        val signer = StubSigner(publicKey) { message ->
+            val valid = signature(message)
+            val s = java.math.BigInteger(1, valid.copyOfRange(32, 64).reversedArray()) + groupOrder
+            val bytes = s.toByteArray().reversedArray().copyOf(32)
+            valid.copyOfRange(0, 32) + bytes
+        }
+
+        assertThrows<SolanaKit.SignError.InvalidSignature> { SolanaKit.signTransaction(fixture.transaction, signer) }
+        Unit
+    }
+
+    @Test
     fun rawSigningRejectsSignatureOverOtherBytes() = runBlocking {
         val fixture = partiallySignedTransaction()
         val signer = StubSigner(publicKey) { signature(it + 0) }

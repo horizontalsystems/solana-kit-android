@@ -6,6 +6,7 @@ import org.sol4k.Base58
 import org.sol4k.Binary
 import org.sol4k.TransactionMessage
 import java.io.ByteArrayOutputStream
+import java.math.BigInteger
 
 /**
  * Signs on behalf of one Solana account without exposing its secret to the kit.
@@ -44,6 +45,9 @@ internal object SignatureVerifier {
     private const val PUBLIC_KEY_SIZE = 32
     private const val SIGNATURE_SIZE = 64
 
+    // L, the order of the ed25519 group: 2^252 + 27742317777372353535851937790883648493
+    private val GROUP_ORDER = BigInteger("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed", 16)
+
     fun publicKey(publicKey: ByteArray): ByteArray {
         if (publicKey.size != PUBLIC_KEY_SIZE) throw SolanaKit.SignError.InvalidPublicKey()
 
@@ -65,11 +69,20 @@ internal object SignatureVerifier {
 
         if (signature.size != SIGNATURE_SIZE) throw SolanaKit.SignError.InvalidSignatureLength()
 
-        val valid = publicKey.size == PUBLIC_KEY_SIZE &&
+        // The verifier takes S modulo the group order, so it would accept S + L as well; a node
+        // does not
+        val valid = publicKey.size == PUBLIC_KEY_SIZE && isCanonical(signature) &&
                 TweetNaclFast.Signature(publicKey, ByteArray(0)).detached_verify(message, signature)
         if (!valid) throw SolanaKit.SignError.InvalidSignature()
 
         return signature
+    }
+
+    // S, the second half of the signature as a little-endian number, is below the group order
+    private fun isCanonical(signature: ByteArray): Boolean {
+        val s = BigInteger(1, signature.copyOfRange(32, SIGNATURE_SIZE).reversedArray())
+
+        return s < GROUP_ORDER
     }
 
     // The signer gets a copy: the signature is checked against the bytes the kit goes on to
