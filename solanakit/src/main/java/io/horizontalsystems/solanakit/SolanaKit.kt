@@ -23,15 +23,12 @@ import io.horizontalsystems.solanakit.models.FullTokenAccount
 import io.horizontalsystems.solanakit.models.FullTransaction
 import io.horizontalsystems.solanakit.models.TokenInfo
 import io.horizontalsystems.solanakit.models.RpcSource
-import io.horizontalsystems.solanakit.models.Transaction
+import io.horizontalsystems.solanakit.models.SignedTransaction
 import io.horizontalsystems.solanakit.network.ConnectionManager
 import io.horizontalsystems.solanakit.noderpc.ApiSyncer
 import io.horizontalsystems.solanakit.noderpc.NftClient
 import io.horizontalsystems.solanakit.transactions.JupiterApiService
-import io.horizontalsystems.solanakit.transactions.KnownPrograms
-import io.horizontalsystems.solanakit.transactions.OneInchFusionProgram
 import io.horizontalsystems.solanakit.transactions.PendingTransactionSyncer
-import io.horizontalsystems.solanakit.transactions.RawTransactionParser
 import io.horizontalsystems.solanakit.transactions.TransactionManager
 import io.horizontalsystems.solanakit.transactions.TransactionSyncer
 import kotlinx.coroutines.CoroutineScope
@@ -45,14 +42,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
-import org.sol4k.Base58
-import org.sol4k.Connection
-import org.sol4k.RpcUrl
+import org.sol4k.TransactionMessage
 import org.sol4k.VersionedTransaction
-import org.sol4k.api.Blockhash
-import org.sol4k.api.Commitment
 import java.math.BigDecimal
-import java.time.Instant
 import java.util.Base64
 import java.util.Objects
 
@@ -204,10 +196,24 @@ class SolanaKit(
     ): List<FullTransaction> =
         transactionManager.getSplTransaction(mintAddress, incoming, fromHash, limit)
 
-    suspend fun sendSol(toAddress: Address, amount: Long, signer: Signer): FullTransaction =
-        transactionManager.sendSol(toAddress, amount, signer.account)
+    /**
+     * Builds, signs, broadcasts and stores a pending SOL transfer.
+     *
+     * @param signer the signer of the kit's address; it only receives the serialized message.
+     * @throws SignError if the signer is of another account or its signature does not verify;
+     * nothing is broadcast or stored then.
+     */
+    suspend fun sendSol(toAddress: Address, amount: Long, signer: ISigner): FullTransaction =
+        transactionManager.sendSol(toAddress, amount, signer)
 
-    suspend fun sendSpl(mintAddress: Address, toAddress: Address, amount: Long, signer: Signer): FullTransaction =
+    /**
+     * Builds, signs, broadcasts and stores a pending SPL or Token-2022 transfer.
+     *
+     * @param signer the signer of the kit's address; it only receives the serialized message.
+     * @throws SignError if the signer is of another account or its signature does not verify;
+     * nothing is broadcast or stored then.
+     */
+    suspend fun sendSpl(mintAddress: Address, toAddress: Address, amount: Long, signer: ISigner): FullTransaction =
         transactionManager.sendSpl(mintAddress, toAddress, amount, signer)
 
     fun fungibleTokenAccounts(): List<FullTokenAccount> =
@@ -222,72 +228,17 @@ class SolanaKit(
         return versionedTx.calculateFee(baseFeeLamports)
     }
 
-    fun sendRawTransaction(hexEncoded: ByteArray, signer: Signer): FullTransaction {
-        val parsed = RawTransactionParser.parse(hexEncoded)
-        val base64Encoded = Base64.getEncoder().encodeToString(hexEncoded)
-        var versionedTx = VersionedTransaction.from(base64Encoded)
-
-        val connection = Connection(RpcUrl.MAINNNET)
-
-        // Refresh the recent blockhash just before signing. Externally-built transactions
-        // (e.g. server-assembled Jupiter swaps) routinely outlive their embedded blockhash
-        // (~60-90s) while the user reviews a confirmation screen — broadcasting then fails
-        // with "Blockhash not found". Replacing it is only safe while nobody else has signed
-        // (a co-signature covers the old bytes), so it is limited to single-signer
-        // transactions. The response is reused below for `lastValidBlockHeight`, which then
-        // describes the blockhash actually embedded in the broadcast transaction; on the
-        // co-signed path it is fetched separately, as before — an UPPER BOUND for the older
-        // embedded blockhash, so pending-expiry detection can lag but never fires early.
-        var refreshedBlockhash: Blockhash? = null
-        if (parsed.requiredSignatures <= 1) {
-            refreshedBlockhash = connection.getLatestBlockhashExtended(Commitment.FINALIZED)
-            versionedTx = VersionedTransaction(versionedTx.message.withNewBlockhash(refreshedBlockhash.blockhash))
-        }
-
-        val signature = Base58.encode(signer.account.sign(versionedTx.message.serialize()))
-        versionedTx.addSignature(signature)
-        val base64WithSignature = Base64.getEncoder().encodeToString(versionedTx.serialize())
-
-        val transactionHash = connection.sendTransaction(versionedTx)
-
-        // Reused from the pre-signing refresh when the message was rewritten; fetched only now,
-        // post-broadcast, on the co-signed path — a transient RPC failure must not abort a send
-        // whose embedded blockhash is still valid.
-        val blockhashInfo = refreshedBlockhash ?: connection.getLatestBlockhashExtended(Commitment.FINALIZED)
-        val swapMints = OneInchFusionProgram.swapMints(parsed.instructions)
-
-        val fullTransaction = FullTransaction(
-            transaction = Transaction(
-                hash = transactionHash,
-                timestamp = Instant.now().epochSecond,
-                fee = versionedTx.calculateFee(baseFeeLamports),
-                from = address.publicKey.toBase58(),
-                to = null,
-                amount = null,
-                pending = true,
-                blockHash = refreshedBlockhash?.blockhash ?: parsed.recentBlockhash,
-                lastValidBlockHeight = blockhashInfo.lastValidBlockHeight,
-                base64Encoded = base64WithSignature,
-                // The program invoked by each compiled instruction (program ids are always
-                // static account keys), filtered to the recognized set — lets clients render
-                // e.g. a Jupiter interaction as a swap while it is still pending. Same
-                // instruction-based derivation as TransactionSyncer's.
-                programIds = KnownPrograms.recognized(parsed.invokedProgramIds),
-                createdTokenAccount = KnownPrograms.createsTokenAccount(parsed.invokedProgramIds),
-                // A Fusion order-create names the pair it will swap, so the pending row can
-                // already show the bought token (its transfer only lands in the resolver's fill).
-                swapSrcMint = swapMints?.srcMint,
-                swapDstMint = swapMints?.dstMint
-            ),
-            listOf()
-        )
-
-        // Persist and emit (as sendSol/sendSpl do), so the pending record shows up in history
-        // immediately instead of only after the next sync discovers it on-chain.
-        transactionManager.registerPendingTransaction(fullTransaction)
-
-        return fullTransaction
-    }
+    /**
+     * Signs an externally built transaction as its fee payer, broadcasts it and stores it as
+     * pending. The recent blockhash is refreshed first when the signer is the only signer, and
+     * the signer signs the message as it is broadcast.
+     *
+     * @param signer the signer of the fee payer (the first account key of the transaction).
+     * @throws SignError if the signer is not the fee payer or its signature does not verify;
+     * nothing is broadcast or stored then.
+     */
+    suspend fun sendRawTransaction(hexEncoded: ByteArray, signer: ISigner): FullTransaction =
+        transactionManager.sendRawTransaction(hexEncoded, signer)
 
     sealed class SyncState {
         class Synced : SyncState()
@@ -325,6 +276,26 @@ class SolanaKit(
     open class SyncError : Exception() {
         class NotStarted : SyncError()
         class NoNetworkConnection : SyncError()
+    }
+
+    /** Thrown when a signer does not fit the request or returns an unusable signature. */
+    sealed class SignError(message: String) : Exception(message) {
+        /** [ISigner.publicKey] is not a 32-byte Ed25519 public key. */
+        class InvalidPublicKey : SignError("The signer's public key is not 32 bytes")
+
+        /**
+         * The signer's key is not the account that has to sign: the kit's own address for
+         * [sendSol] and [sendSpl], the fee payer of the transaction for [sendRawTransaction].
+         * Both values are Base58 addresses.
+         */
+        class SignerMismatch(val expected: String, val actual: String) :
+            SignError("The signer is of $actual, the signature of $expected is needed")
+
+        /** The signer returned something other than 64 bytes. */
+        class InvalidSignatureLength : SignError("The signature is not 64 bytes")
+
+        /** The signature is not a valid Ed25519 signature of the requested bytes for the expected key. */
+        class InvalidSignature : SignError("The signature does not verify for the signer's key")
     }
 
     companion object {
@@ -386,6 +357,53 @@ class SolanaKit(
             syncManager.listener = kit
 
             return kit
+        }
+
+        /**
+         * Signs a raw serialized transaction through an external signer without changing its
+         * message: the signature goes into the slot of the signer's key among the required
+         * signers, other signatures and the recent blockhash are left untouched. The signer
+         * receives the serialized message; its signature is verified against these bytes and
+         * its key before the transaction is returned.
+         *
+         * @throws SignRawTransactionError.SignerNotRequired if the signer's key is not a
+         * required signer (the signer is not asked then).
+         * @throws SignError if the public key or the returned signature is not valid.
+         */
+        suspend fun signTransaction(rawTransaction: ByteArray, signer: ISigner): SignedTransaction {
+            val signing = RawTransactionSigning(rawTransaction, SignatureVerifier.publicKey(signer))
+            return signing.signed(signer.sign(signing.messageBytes))
+        }
+
+        /**
+         * Signs arbitrary bytes (an off-chain message, e.g. WalletConnect `solana_signMessage`)
+         * through an external signer and verifies the result against the signer's key.
+         *
+         * Refuses bytes that are a serialized transaction message (see [isTransactionMessage])
+         * before the signer is asked: a signature over them is a valid transaction signature.
+         *
+         * @return the raw 64-byte Ed25519 signature.
+         * @throws TransactionMessageSignRefusedException if [message] is a transaction message.
+         * @throws SignError if the public key or the returned signature is not valid.
+         */
+        suspend fun signMessage(message: ByteArray, signer: ISigner): ByteArray {
+            val publicKey = SignatureVerifier.publicKey(signer)
+            if (isTransactionMessage(message)) throw TransactionMessageSignRefusedException()
+            return SignatureVerifier.signature(message, signer, publicKey)
+        }
+
+        /**
+         * True when [message] is a serialized Solana transaction message (legacy or versioned):
+         * it survives an exact deserialize and serialize round trip through the codec used for
+         * signing. Genuine off-chain messages do not.
+         */
+        fun isTransactionMessage(message: ByteArray): Boolean {
+            if (message.isEmpty()) return false
+            return try {
+                TransactionMessage.deserialize(message).serialize().contentEquals(message)
+            } catch (e: Exception) {
+                false
+            }
         }
 
         fun clear(context: Context, walletId: String) {

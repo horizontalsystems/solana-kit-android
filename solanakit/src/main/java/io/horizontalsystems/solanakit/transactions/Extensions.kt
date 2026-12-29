@@ -2,7 +2,6 @@ package io.horizontalsystems.solanakit.transactions
 
 import com.solana.actions.Action
 import com.solana.actions.findSPLTokenDestinationAddress
-import com.solana.actions.serializeAndSendWithFee
 import com.solana.api.Api
 import com.solana.api.getBalance
 import com.solana.api.getBlockHeight
@@ -13,13 +12,17 @@ import com.solana.core.PublicKey
 import com.solana.core.Transaction
 import com.solana.core.TransactionInstruction
 import com.solana.models.ConfirmedTransaction
+import com.solana.models.RpcSendTransactionConfig
 import com.solana.models.buffer.BufferInfo
 import com.solana.programs.AssociatedTokenProgram
 import com.solana.programs.SystemProgram
 import com.solana.programs.TokenProgram
-import com.solana.vendor.ContResult
 import com.solana.vendor.ResultError
-import com.solana.vendor.flatMap
+import io.horizontalsystems.solanakit.ISigner
+import io.horizontalsystems.solanakit.SignatureVerifier
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.Base64
 import kotlin.coroutines.resume
@@ -59,8 +62,18 @@ suspend fun Action.sendSOL(
     amount: Long,
     instructions: List<TransactionInstruction>,
     recentBlockHash: String
+): Pair<String, String> =
+    sendSOL(account.publicKey, destination, amount, instructions, recentBlockHash, AccountSigner(account))
+
+internal suspend fun Action.sendSOL(
+    feePayer: PublicKey,
+    destination: PublicKey,
+    amount: Long,
+    instructions: List<TransactionInstruction>,
+    recentBlockHash: String,
+    signer: ISigner
 ): Pair<String, String> {
-    val transferInstruction = SystemProgram.transfer(account.publicKey, destination, amount)
+    val transferInstruction = SystemProgram.transfer(feePayer, destination, amount)
     val transaction = Transaction()
 
     if (instructions.isNotEmpty()) {
@@ -69,10 +82,8 @@ suspend fun Action.sendSOL(
 
     transaction.add(transferInstruction)
 
-    val signature = awaitResult<String> { callback ->
-        serializeAndSendWithFee(transaction, listOf(account), recentBlockHash, onComplete = callback)
-    }
-    return Pair(signature, encodeBase64(transaction))
+    val base64Trx = signed(transaction, feePayer, recentBlockHash, signer)
+    return Pair(broadcast(base64Trx), base64Trx)
 }
 
 suspend fun Action.sendSPLTokens(
@@ -84,63 +95,108 @@ suspend fun Action.sendSPLTokens(
     account: Account,
     instructions: List<TransactionInstruction>,
     recentBlockHash: String
-): Pair<String, String> = suspendCancellableCoroutine { continuation ->
-    ContResult { cb ->
-        this.findSPLTokenDestinationAddress(
-            mintAddress,
-            destinationAddress,
-            allowUnfundedRecipient
-        ) { cb(it) }
-    }.flatMap { spl ->
-        val toPublicKey = spl.first
-        val unregisteredAssociatedToken = spl.second
-        if (fromPublicKey.toBase58() == toPublicKey.toBase58()) {
-            return@flatMap ContResult.failure(ResultError("Same send and destination address."))
-        }
-        val transaction = Transaction()
+): Pair<String, String> = sendSPLTokens(
+    mintAddress = mintAddress,
+    fromPublicKey = fromPublicKey,
+    destinationAddress = destinationAddress,
+    amount = amount,
+    allowUnfundedRecipient = allowUnfundedRecipient,
+    feePayer = account.publicKey,
+    instructions = instructions,
+    recentBlockHash = recentBlockHash,
+    signer = AccountSigner(account)
+)
 
-        if (instructions.isNotEmpty()) {
-            transaction.add(*instructions.toTypedArray())
-        }
-
-        // create associated token address
-        if (unregisteredAssociatedToken) {
-            val mint = mintAddress
-            val owner = destinationAddress
-            val createATokenInstruction = AssociatedTokenProgram.createAssociatedTokenAccountInstruction(
-                mint = mint,
-                associatedAccount = toPublicKey,
-                owner = owner,
-                payer = account.publicKey
-            )
-            transaction.add(createATokenInstruction)
-        }
-
-        // send instruction
-        val sendInstruction = TokenProgram.transfer(fromPublicKey, toPublicKey, amount, account.publicKey)
-        transaction.add(sendInstruction)
-        return@flatMap ContResult.success(transaction)
-    }.flatMap { transaction ->
-        return@flatMap ContResult<Pair<String, String>, ResultError> { cb ->
-            this.serializeAndSendWithFee(transaction, listOf(account), recentBlockHash) { result ->
-                result.onSuccess {
-                    cb(com.solana.vendor.Result.success(Pair(it, encodeBase64(transaction))))
-                }.onFailure {
-                    cb(com.solana.vendor.Result.failure(ResultError(it)))
-                }
-            }
-        }
-    }.run { result ->
-        if (!continuation.isActive) return@run
-        result.onSuccess {
-            continuation.resume(it)
-        }.onFailure {
-            continuation.resumeWithException(it)
+internal suspend fun Action.sendSPLTokens(
+    mintAddress: PublicKey,
+    fromPublicKey: PublicKey,
+    destinationAddress: PublicKey,
+    amount: Long,
+    allowUnfundedRecipient: Boolean = false,
+    feePayer: PublicKey,
+    instructions: List<TransactionInstruction>,
+    recentBlockHash: String,
+    signer: ISigner
+): Pair<String, String> {
+    val (toPublicKey, unregisteredAssociatedToken) = suspendCancellableCoroutine { continuation ->
+        findSPLTokenDestinationAddress(mintAddress, destinationAddress, allowUnfundedRecipient) { result ->
+            // The lookup can report a failure and then a result; only the first one counts.
+            if (!continuation.isActive) return@findSPLTokenDestinationAddress
+            result
+                .onSuccess { continuation.resume(it) }
+                .onFailure { continuation.resumeWithException(it) }
         }
     }
+
+    if (fromPublicKey.toBase58() == toPublicKey.toBase58()) {
+        throw ResultError("Same send and destination address.")
+    }
+
+    val transaction = Transaction()
+
+    if (instructions.isNotEmpty()) {
+        transaction.add(*instructions.toTypedArray())
+    }
+
+    // create associated token address
+    if (unregisteredAssociatedToken) {
+        val createATokenInstruction = AssociatedTokenProgram.createAssociatedTokenAccountInstruction(
+            mint = mintAddress,
+            associatedAccount = toPublicKey,
+            owner = destinationAddress,
+            payer = feePayer
+        )
+        transaction.add(createATokenInstruction)
+    }
+
+    // send instruction
+    transaction.add(TokenProgram.transfer(fromPublicKey, toPublicKey, amount, feePayer))
+
+    val base64Trx = signed(transaction, feePayer, recentBlockHash, signer)
+    val transactionHash = try {
+        broadcast(base64Trx)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        // A failed broadcast of a token send has always been reported wrapped.
+        throw ResultError(e)
+    }
+
+    return Pair(transactionHash, base64Trx)
 }
 
-private fun encodeBase64(transaction: Transaction): String {
-    val serialized = transaction.serialize()
-    return Base64.getEncoder().encodeToString(serialized)
+/**
+ * Signs [transaction] as [feePayer], its only signer, and returns it serialized in Base64.
+ *
+ * The signature is verified against the message and [feePayer] here, so a wrong signature or an
+ * exception of the signer leaves nothing to broadcast.
+ */
+private suspend fun signed(
+    transaction: Transaction,
+    feePayer: PublicKey,
+    recentBlockHash: String,
+    signer: ISigner
+): String {
+    transaction.setRecentBlockHash(recentBlockHash)
+    transaction.feePayer = feePayer
+
+    val signature = SignatureVerifier.signature(transaction.serializeMessage(), signer, feePayer.pubkey)
+    currentCoroutineContext().ensureActive()
+    transaction.addSignature(feePayer, signature)
+
+    return Base64.getEncoder().encodeToString(transaction.serialize())
+}
+
+/** Broadcasts a signed transaction and returns the transaction hash the node answers with. */
+private suspend fun Action.broadcast(base64Trx: String): String =
+    awaitResult { callback ->
+        api.router.request("sendTransaction", listOf(base64Trx, RpcSendTransactionConfig()), String::class.java, callback)
+    }
+
+/** Lets an account of the SolanaKT library sign through the same path as an [ISigner]. */
+private class AccountSigner(private val account: Account) : ISigner {
+    override val publicKey: ByteArray
+        get() = account.publicKey.pubkey
+
+    override suspend fun sign(message: ByteArray): ByteArray = account.sign(message)
 }
